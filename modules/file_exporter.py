@@ -41,6 +41,7 @@ Learning integration:
 import os
 import re
 import csv
+import json
 import time
 import math
 import threading
@@ -229,6 +230,7 @@ class FileExporter:
         self._log = log or (lambda l, m: None)
         self._on_progress = on_progress or (lambda d: None)
         self._abort = abort_flag or (lambda: False)
+        config = dict(config)
 
         run_start = time.time()
         # Per-run identifier baked into this run's log filenames (debug .log
@@ -362,6 +364,28 @@ class FileExporter:
                     student_id, '', '', 'document.pdf',
                     csv_folders=config.get('_current_csv_folders'),
                 )
+
+                # Fast, deterministic path for same-origin direct document links:
+                # fetch(link) directly in JS so each URL's bytes are bound 1:1
+                # to this student's folder & filename with zero download races.
+                direct_files_got = self._try_fetch_direct_link(
+                    driver, config, student_id, link, direct_target_dir, download_dir_abs
+                )
+                if direct_files_got is not None:
+                    files_got = direct_files_got
+                    learning_engine.record_latency(link, 'page_load', time.time() - t_nav)
+                    learning_engine.record_student_insight(student_id, 'has_files', files_got > 0)
+                    if files_got > 0:
+                        success_count += 1
+                    total_files_downloaded += files_got
+                    SessionManager.update_item_status(active_module_id, student_id, success=True)
+                    self._on_progress({
+                        'type': 'student_done',
+                        'students_traversed': idx + 1,
+                        'total_students': len(students),
+                    })
+                    continue
+
                 if self._armed_download_dir != direct_target_dir:
                     set_download_behavior(driver, direct_target_dir, log_func=self._log)
                     self._armed_download_dir = direct_target_dir
@@ -442,6 +466,23 @@ class FileExporter:
                               f"site bounced back to login. Re-authenticating and retrying...")
                     try:
                         self._perform_login(driver, wait, config, login_url)
+                        direct_after_login = self._try_fetch_direct_link(
+                            driver, config, student_id, link, direct_target_dir, download_dir_abs
+                        )
+                        if direct_after_login is not None:
+                            files_got = direct_after_login
+                            learning_engine.record_latency(link, 'page_load', time.time() - t_nav)
+                            learning_engine.record_student_insight(student_id, 'has_files', files_got > 0)
+                            if files_got > 0:
+                                success_count += 1
+                            total_files_downloaded += files_got
+                            SessionManager.update_item_status(active_module_id, student_id, success=True)
+                            self._on_progress({
+                                'type': 'student_done',
+                                'students_traversed': idx + 1,
+                                'total_students': len(students),
+                            })
+                            continue
                         driver.get(link)
                         wait_for_page_ready(driver, timeout=15)
                         if self._is_on_login_page(driver, config, settle_timeout=4.0):
@@ -550,6 +591,17 @@ class FileExporter:
                                 else:
                                     self._log('error', f"Unexpected error processing {student_id}: {proc_err}")
 
+                    if files_got == 0:
+                        late_got = self._capture_direct_link_download(
+                            driver, config, student_id, link,
+                            direct_target_dir, download_dir_abs,
+                            files_before_nav, url_before_nav,
+                            poll_if_empty=False,
+                        )
+                        if late_got:
+                            files_got = late_got
+
+                self._cleanup_broken_downloads(direct_target_dir)
                 learning_engine.record_student_insight(student_id, 'has_files', files_got > 0)
                 if files_got == 0:
                     dump_path = self._dump_debug_html(driver, student_id, download_dir_abs)
@@ -585,6 +637,7 @@ class FileExporter:
                 pass
             driver = None
             from core.utils import remove_empty_dirs
+            self._cleanup_broken_downloads(download_dir_abs)
             remove_empty_dirs(download_dir_abs)
 
             duration = time.time() - run_start
@@ -758,7 +811,7 @@ class FileExporter:
 
             try:
                 exporter.run(
-                    config=config,
+                    config=dict(config),
                     students=chunk_students,
                     download_dir=download_dir,
                     folder_hierarchy_template=folder_hierarchy_template,
@@ -801,6 +854,7 @@ class FileExporter:
             t.join()
 
         from core.utils import remove_empty_dirs
+        FileExporter._cleanup_broken_downloads(download_dir_abs)
         remove_empty_dirs(download_dir_abs)
 
         duration = time.time() - run_start
@@ -1296,10 +1350,138 @@ class FileExporter:
     # Unified per-page processing + tab discovery + generic generate buttons
     # ------------------------------------------------------------------ #
 
+    def _try_fetch_direct_link(
+        self, driver, config: dict, student_id: str, link: str,
+        target_dir: str, download_dir_abs: str,
+    ) -> int | None:
+        """Attempt to fetch *link* directly via same-origin ``fetch()`` in the browser.
+
+        Returns ``1`` if *link* returned a non-HTML document (or an attachment) and
+        was saved into *target_dir*, or ``None`` if *link* is an HTML page,
+        cross-origin, or needs normal ``driver.get(link)`` navigation.
+        """
+        if not link or not link.lower().startswith(('http://', 'https://')):
+            return None
+        try:
+            script = """
+            const url = arguments[0];
+            const callback = arguments[arguments.length - 1];
+            try {
+                const u = new URL(url, window.location.href);
+                if (u.origin !== window.location.origin) { callback('CROSS_ORIGIN'); return; }
+            } catch (e) { callback('CROSS_ORIGIN'); return; }
+            fetch(url, { credentials: 'include' })
+                .then(r => {
+                    if (!r.ok) { callback('HTTP_ERR:' + r.status); return null; }
+                    const ct = (r.headers.get('content-type') || '').toLowerCase();
+                    const cd = (r.headers.get('content-disposition') || '').toLowerCase();
+                    if (ct.includes('text/html') && !cd.includes('attachment')) {
+                        callback('HTML_PAGE');
+                        return null;
+                    }
+                    return r.blob().then(blob => {
+                        if (!blob || blob.size === 0) { callback('EMPTY'); return; }
+                        const reader = new FileReader();
+                        reader.onloadend = () => callback(JSON.stringify({
+                            dataUrl: reader.result,
+                            contentType: ct,
+                            disposition: r.headers.get('content-disposition') || ''
+                        }));
+                        reader.onerror = () => callback('READ_ERR');
+                        reader.readAsDataURL(blob);
+                    });
+                })
+                .catch(() => callback('FETCH_ERR'));
+            """
+            raw = driver.execute_async_script(script, link)
+        except Exception:
+            return None
+
+        if not raw or not isinstance(raw, str) or not raw.startswith('{'):
+            return None
+
+        try:
+            payload = json.loads(raw)
+            data_url = payload.get('dataUrl', '')
+            if ',' not in data_url:
+                return None
+            header, encoded = data_url.split(',', 1)
+            file_bytes = base64.b64decode(encoded)
+        except Exception:
+            return None
+
+        if not file_bytes:
+            return None
+
+        mime_type = (payload.get('contentType') or '').split(';')[0].strip().lower()
+        if not mime_type and header.startswith('data:') and ';' in header:
+            mime_type = header[5:header.index(';')].lower()
+
+        default_ext = MIME_TO_EXT.get(mime_type, '')
+        if not default_ext and file_bytes[:4] == b'%PDF':
+            default_ext = '.pdf'
+
+        # Extract filename from Content-Disposition if available
+        cd_name = ''
+        disp = payload.get('disposition') or ''
+        m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)", disp)
+        m_plain = re.search(r'filename\s*=\s*"?([^";\r\n]+)"?', disp)
+        if m_star:
+            cd_name = urllib.parse.unquote(m_star.group(1).strip().strip('"'))
+        elif m_plain:
+            cd_name = m_plain.group(1).strip().strip('"')
+
+        csv_fn = (config.get('_current_csv_filename') or '').strip()
+        if csv_fn:
+            desired_name = self._apply_csv_filename_override(
+                config, cd_name or f"document{default_ext}", default_ext=default_ext
+            )
+        elif cd_name:
+            desired_name = _sanitize(cd_name)
+            if not os.path.splitext(desired_name)[1] and default_ext:
+                desired_name += default_ext
+        else:
+            desired_name = _sanitize(f"{student_id}{default_ext}")
+
+        os.makedirs(target_dir, exist_ok=True)
+        new_hash = hashlib.sha256(file_bytes).hexdigest()
+        new_size = len(file_bytes)
+        matched_file = self._find_existing_sha256_match(target_dir, new_hash, new_size, desired_name)
+        if matched_file:
+            status = 'duplicate'
+            final_name = os.path.basename(matched_file)
+            self._log('info', f"[DIRECT] {student_id} matched existing '{final_name}' via SHA-256; skipped.")
+        else:
+            out_path = self._get_unique_target_path(target_dir, desired_name)
+            with open(out_path, 'wb') as out_f:
+                out_f.write(file_bytes)
+            status = 'downloaded'
+            final_name = os.path.basename(out_path)
+            self._log('info', f"[DIRECT] Saved {student_id} -> {out_path}")
+
+        file_ext = os.path.splitext(final_name)[1].replace('.', '').upper() or 'PDF'
+        self._write_log_csv(download_dir_abs, [{
+            'studentId': student_id,
+            'fileName': final_name,
+            'fileType': file_ext,
+            'directory': target_dir,
+            'action': 'downloaded',
+            'actionComment': 'Direct link fetch' if status == 'downloaded' else 'Duplicate content already on disk',
+            'validation': 'verified',
+        }])
+        self._on_progress({
+            'type': 'file_done',
+            'files_done': 1,
+            'student_files_done': 1,
+            'student_files_total': 1,
+        })
+        return 1
+
     def _capture_direct_link_download(
         self, driver, config: dict, student_id: str, link: str,
         target_dir: str, download_dir_abs: str,
         files_before_nav: set, url_before_nav: str,
+        poll_if_empty: bool = True,
     ) -> int | None:
         """Detect and finalize a file download triggered directly by navigating to *link*.
 
@@ -1311,7 +1493,18 @@ class FileExporter:
                 current = set(os.listdir(target_dir))
             except OSError:
                 return []
-            return [f for f in (current - files_before_nav)]
+            candidates = []
+            for f in (current - files_before_nav):
+                if f.lower() in ('downloads.htm', 'downloads.html') or (
+                    f.lower().startswith('downloads (') and f.lower().endswith(('.htm', '.html'))
+                ):
+                    try:
+                        os.remove(os.path.join(target_dir, f))
+                    except Exception:
+                        pass
+                    continue
+                candidates.append(f)
+            return candidates
 
         new_entries = _has_download_activity()
         try:
@@ -1319,24 +1512,42 @@ class FileExporter:
         except Exception:
             current_url = ''
 
-        # When Chrome turns a navigation into a direct download, current_url stays
-        # at url_before_nav. Poll briefly in case the file lands slightly after get().
-        if not new_entries and url_before_nav and current_url == url_before_nav and current_url != link:
-            deadline = time.time() + 2.0
-            while time.time() < deadline:
-                time.sleep(0.2)
-                new_entries = _has_download_activity()
-                if new_entries:
-                    break
+        if poll_if_empty and not new_entries:
+            url_unchanged = bool(url_before_nav and current_url == url_before_nav and current_url != link)
+            blank_page = not current_url or current_url == 'about:blank'
+            has_csv_filename = bool((config.get('_current_csv_filename') or '').strip())
+            low_link = (link or '').lower()
+            looks_like_doc = any(
+                kw in low_link
+                for kw in ('print', 'download', 'export', 'transcript', 'pdf', 'report', 'document')
+            )
+            minimal_body = False
+            if not (url_unchanged or blank_page or has_csv_filename or looks_like_doc):
+                try:
+                    body_len = driver.execute_script(
+                        "return (document.body && document.body.innerText) "
+                        "? document.body.innerText.trim().length : 0;"
+                    )
+                    minimal_body = (body_len is not None and int(body_len) < 200)
+                except Exception:
+                    minimal_body = False
+
+            if url_unchanged or blank_page or has_csv_filename or looks_like_doc or minimal_body:
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    time.sleep(0.25)
+                    new_entries = _has_download_activity()
+                    if new_entries:
+                        break
 
         if new_entries:
             csv_fn = (config.get('_current_csv_filename') or '').strip()
-            # Wait briefly so _resolve_native_download sees the finished filename if still .crdownload
-            wait_for_downloads_to_finish(target_dir, timeout=20)
+            wait_for_downloads_to_finish(target_dir, timeout=30)
             try:
                 finished_new = [
                     f for f in (set(os.listdir(target_dir)) - files_before_nav)
                     if not f.endswith(('.crdownload', '.tmp'))
+                    and not self._is_broken_download_filename(f)
                 ]
             except OSError:
                 finished_new = []
@@ -1349,6 +1560,7 @@ class FileExporter:
                 desired_name = f"{student_id}.pdf"
 
             result = self._resolve_native_download(target_dir, desired_name, files_before_nav)
+            self._cleanup_broken_downloads(target_dir)
             if result in ('downloaded', 'duplicate'):
                 saved_name = desired_name
                 if finished_new:
@@ -2965,6 +3177,34 @@ class FileExporter:
             f"\u2014 modal/tab strategy exhausted.")
         return 'failed'
 
+    @staticmethod
+    def _is_broken_download_filename(filename: str) -> bool:
+        """Return True for Chrome broken/incomplete download artifacts."""
+        low = filename.lower()
+        if low.endswith(('.crdownload', '.tmp')):
+            return True
+        if low in ('downloads.htm', 'downloads.html'):
+            return True
+        if low.startswith('downloads (') and low.endswith(('.htm', '.html')):
+            return True
+        return False
+
+    @staticmethod
+    def _cleanup_broken_downloads(root_dir: str) -> int:
+        """Recursively remove Chrome broken/incomplete download artifacts under *root_dir*."""
+        removed = 0
+        if not root_dir or not os.path.isdir(root_dir):
+            return removed
+        for dirpath, _, filenames in os.walk(root_dir):
+            for fn in filenames:
+                if FileExporter._is_broken_download_filename(fn):
+                    try:
+                        os.remove(os.path.join(dirpath, fn))
+                        removed += 1
+                    except Exception:
+                        pass
+        return removed
+
     def _resolve_native_download(self, folder_path: str, file_name: str, files_before: set) -> str:
         """Check whether Chrome's own download mechanism already saved a file
         into folder_path. Waits for any in-progress download to finish, then
@@ -2991,6 +3231,13 @@ class FileExporter:
         # Use non-html files if any exist; only fall back to html if that's
         # all that landed AND the intended file is itself html.
         if non_html:
+            # Remove any Chrome error pages (downloads.htm / .html) that landed alongside real files
+            for f in new_files:
+                if os.path.splitext(f)[1].lower() in html_exts and self._is_broken_download_filename(f):
+                    try:
+                        os.remove(os.path.join(folder_path, f))
+                    except Exception:
+                        pass
             new_files = non_html
         elif intended_ext not in html_exts:
             # Only html files landed but we expected something else -- Chrome
@@ -3003,6 +3250,14 @@ class FileExporter:
             self._log('debug', f"No native download found on disk for '{file_name}' "
                                f"(only Chrome error page(s) landed; removed them).")
             return 'failed'
+
+        # Clean up any stalled .crdownload / .tmp files from this attempt
+        for f in (files_after - files_before):
+            if f.endswith(('.crdownload', '.tmp')):
+                try:
+                    os.remove(os.path.join(folder_path, f))
+                except Exception:
+                    pass
 
         if not new_files:
             self._log('debug', f"No native download found on disk for '{file_name}' either.")
@@ -3055,7 +3310,18 @@ class FileExporter:
                 return 'duplicate'
 
             target_path = self._get_unique_target_path(folder_path, safe_name)
-            os.rename(downloaded_path, target_path)
+            renamed = False
+            last_err = None
+            for attempt in range(6):
+                try:
+                    os.rename(downloaded_path, target_path)
+                    renamed = True
+                    break
+                except OSError as ren_err:
+                    last_err = ren_err
+                    time.sleep(0.4)
+            if not renamed and last_err is not None:
+                raise last_err
         except Exception as e:
             self._log('warning', f"Could not rename native download '{downloaded_path}' to "
                                   f"'{target_path}': {e} -- file is on disk under its original name.")

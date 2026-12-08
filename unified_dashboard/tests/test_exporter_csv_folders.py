@@ -267,6 +267,147 @@ class TestExporterCsvFolders(unittest.TestCase):
         )
         self.assertIsNone(got)
 
+    def test_try_fetch_direct_link_binds_each_student_to_own_folder_and_filename(self):
+        import base64, json
+        exporter = FileExporter()
+        exporter._log = lambda lvl, msg: None
+        exporter._on_progress = lambda d: None
+        exporter._run_id = "test_fetch_direct"
+
+        pdf_b64_1 = base64.b64encode(b"%PDF-1.4 student-102027").decode("ascii")
+        pdf_b64_2 = base64.b64encode(b"%PDF-1.4 student-102054").decode("ascii")
+
+        mock_driver = unittest.mock.MagicMock()
+        mock_driver.execute_async_script.side_effect = [
+            json.dumps({
+                "dataUrl": f"data:application/pdf;base64,{pdf_b64_1}",
+                "contentType": "application/pdf",
+                "disposition": 'attachment; filename="admin_custom_transcript_print.pdf"',
+            }),
+            json.dumps({
+                "dataUrl": f"data:application/pdf;base64,{pdf_b64_2}",
+                "contentType": "application/pdf",
+                "disposition": 'attachment; filename="admin_custom_transcript_print.pdf"',
+            }),
+            "HTML_PAGE",
+        ]
+
+        dir1 = os.path.join(self.temp_dir, "OC40", "FLOR DANIELA ZAMARRON")
+        dir2 = os.path.join(self.temp_dir, "OC 47", "ALEIA ALEXANDRA MENDOZA")
+
+        got1 = exporter._try_fetch_direct_link(
+            mock_driver, {"_current_csv_filename": "FLOR DANIELA ZAMARRON"},
+            "102027", "https://calinstitute.orbundsis.com/print?id=1", dir1, self.temp_dir,
+        )
+        got2 = exporter._try_fetch_direct_link(
+            mock_driver, {"_current_csv_filename": "ALEIA ALEXANDRA MENDOZA"},
+            "102054", "https://calinstitute.orbundsis.com/print?id=2", dir2, self.temp_dir,
+        )
+        got_html = exporter._try_fetch_direct_link(
+            mock_driver, {}, "1001", "https://calinstitute.orbundsis.com/profile", dir1, self.temp_dir,
+        )
+
+        self.assertEqual(got1, 1)
+        self.assertEqual(got2, 1)
+        self.assertIsNone(got_html)
+        with open(os.path.join(dir1, "FLOR DANIELA ZAMARRON.pdf"), "rb") as f:
+            self.assertEqual(f.read(), b"%PDF-1.4 student-102027")
+        with open(os.path.join(dir2, "ALEIA ALEXANDRA MENDOZA.pdf"), "rb") as f:
+            self.assertEqual(f.read(), b"%PDF-1.4 student-102054")
+
+    def test_broken_downloads_cleanup_and_rename_retry(self):
+        exporter = FileExporter()
+        exporter._log = lambda lvl, msg: None
+
+        target_dir = os.path.join(self.temp_dir, "OC40", "STUDENT")
+        os.makedirs(target_dir, exist_ok=True)
+        files_before = set(os.listdir(target_dir))
+
+        # Drop a real PDF plus broken Chrome artifacts
+        pdf_path = os.path.join(target_dir, "raw_transcript.pdf")
+        htm_path = os.path.join(target_dir, "downloads.htm")
+        htm_dup_path = os.path.join(target_dir, "downloads (1).html")
+        cr_path = os.path.join(target_dir, "Unconfirmed 12345.crdownload")
+        with open(pdf_path, "wb") as f:
+            f.write(b"%PDF-1.4 real content")
+        for junk in (htm_path, htm_dup_path, cr_path):
+            with open(junk, "wb") as f:
+                f.write(b"junk")
+
+        real_rename = os.rename
+        attempts = {"count": 0}
+
+        def flaky_rename(src, dst):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise PermissionError("WinError 32: simulated AV lock")
+            return real_rename(src, dst)
+
+        with patch("modules.file_exporter.os.rename", side_effect=flaky_rename), \
+             patch("modules.file_exporter.wait_for_downloads_to_finish"), \
+             patch("modules.file_exporter.time.sleep"):
+            res = exporter._resolve_native_download(target_dir, "FLOR DANIELA ZAMARRON", files_before)
+
+        self.assertEqual(res, "downloaded")
+        self.assertEqual(attempts["count"], 2)
+        self.assertTrue(os.path.isfile(os.path.join(target_dir, "FLOR DANIELA ZAMARRON.pdf")))
+        self.assertFalse(os.path.exists(htm_path))
+        self.assertFalse(os.path.exists(htm_dup_path))
+        self.assertFalse(os.path.exists(cr_path))
+
+        # Verify recursive cleanup removes leftover artifacts but keeps real PDF
+        leftover_tmp = os.path.join(target_dir, "partial.crdownload")
+        with open(leftover_tmp, "wb") as f:
+            f.write(b"partial")
+        removed = FileExporter._cleanup_broken_downloads(self.temp_dir)
+        self.assertEqual(removed, 1)
+        self.assertFalse(os.path.exists(leftover_tmp))
+        self.assertTrue(os.path.isfile(os.path.join(target_dir, "FLOR DANIELA ZAMARRON.pdf")))
+
+    def test_delayed_jsp_redirect_with_url_change_and_downloads_htm_gets_renamed(self):
+        exporter = FileExporter()
+        exporter._log = lambda lvl, msg: None
+        exporter._on_progress = lambda d: None
+        exporter._run_id = "test_delayed_jsp"
+
+        target_dir = os.path.join(self.temp_dir, "HAW 2", "BRANDOM MOYA LOPEZ")
+        os.makedirs(target_dir, exist_ok=True)
+        files_before = set(os.listdir(target_dir))
+
+        jsp_url = "https://calinstitute.orbundsis.com/einstein-freshair/touch/admin_custom_transcript_print.jsp?studentid=4099999"
+        mock_driver = unittest.mock.MagicMock()
+        mock_driver.current_url = jsp_url  # URL changed from login page to JSP page!
+
+        # Simulate: first poll finds downloads.htm, second poll drops admin_print_transcript14.pdf
+        sleep_calls = {"n": 0}
+
+        def fake_sleep(_sec):
+            sleep_calls["n"] += 1
+            if sleep_calls["n"] == 1:
+                with open(os.path.join(target_dir, "downloads.htm"), "wb") as f:
+                    f.write(b"<html>error</html>")
+            elif sleep_calls["n"] == 2:
+                with open(os.path.join(target_dir, "admin_print_transcript14.pdf"), "wb") as f:
+                    f.write(b"%PDF-1.4 brandom transcript")
+
+        with patch("modules.file_exporter.time.sleep", side_effect=fake_sleep), \
+             patch("modules.file_exporter.wait_for_downloads_to_finish"):
+            got = exporter._capture_direct_link_download(
+                driver=mock_driver,
+                config={"_current_csv_filename": "BRANDOM MOYA LOPEZ"},
+                student_id="200987",
+                link=jsp_url,
+                target_dir=target_dir,
+                download_dir_abs=self.temp_dir,
+                files_before_nav=files_before,
+                url_before_nav="https://calinstitute.orbundsis.com/login.jsp",
+            )
+
+        self.assertEqual(got, 1)
+        self.assertTrue(os.path.isfile(os.path.join(target_dir, "BRANDOM MOYA LOPEZ.pdf")))
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "admin_print_transcript14.pdf")))
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "downloads.htm")))
+
 
 if __name__ == "__main__":
     unittest.main()

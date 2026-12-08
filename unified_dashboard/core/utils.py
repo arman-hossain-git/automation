@@ -149,6 +149,7 @@ def build_output_path(
     segment: str,
     category: str,
     filename: str,
+    csv_folders: list[str] | None = None,
 ) -> str:
     """
     Build destination directory path based on a customizable folder hierarchy template.
@@ -159,17 +160,38 @@ def build_output_path(
       - {category}  : Row category (e.g. 'Transcripts', 'Files')
       - {ext}       : File extension without dot (e.g. 'pdf')
       - {date}      : Current date ISO format ('YYYY-MM-DD')
+      - {folders}   : Optional nested folder path from selected CSV columns
+
+    If *csv_folders* is provided and neither ``{folders}`` nor ``{csv_folders}``
+    is in *template*, the sanitized CSV folder segments are prepended as parent
+    folders directly under *base_download_dir*.
 
     Default template: '{studentId}/{segment}/{category}'
     """
     if not template or not template.strip():
-        template = "{studentId}/{segment}/{category}"
+        if not csv_folders:
+            template = "{studentId}/{segment}/{category}"
+        else:
+            template = ""
 
     sid_clean = sanitize_filename(student_id.strip())
     seg_clean = sanitize_filename(segment.strip()) if segment and segment != "Uncategorized" else ""
     cat_clean = sanitize_filename(category.strip()) if category and category != "Uncategorized" else ""
     ext_clean = os.path.splitext(filename)[1].lstrip('.').lower() or "file"
     today_str = datetime.date.today().isoformat()
+
+    folder_parts: list[str] = []
+    for raw_folder in (csv_folders or []):
+        if not raw_folder or not str(raw_folder).strip():
+            continue
+        for seg in str(raw_folder).replace('\\', '/').split('/'):
+            seg_s = seg.strip()
+            if not seg_s or seg_s in ('.', '..'):
+                continue
+            folder_parts.append(sanitize_filename(seg_s))
+
+    folders_str = "/".join(folder_parts)
+    has_folders_token = "{folders}" in template or "{csv_folders}" in template
 
     # Replace placeholders
     rendered = (
@@ -179,10 +201,14 @@ def build_output_path(
                 .replace("{category}", cat_clean)
                 .replace("{ext}", ext_clean)
                 .replace("{date}", today_str)
+                .replace("{folders}", folders_str)
+                .replace("{csv_folders}", folders_str)
     )
 
     # Split into folder parts, filtering out empty ones (e.g., if segment is blank)
     parts = [p.strip() for p in rendered.replace('\\', '/').split('/') if p.strip()]
+    if folder_parts and not has_folders_token:
+        parts = folder_parts + parts
 
     target_dir = os.path.join(base_download_dir, *parts) if parts else base_download_dir
     os.makedirs(target_dir, exist_ok=True)
@@ -469,31 +495,83 @@ def load_credentials(path: str, required_keys: list[str] | None = None) -> dict 
     return data
 
 
+def _detect_csv_delimiter(sample: str) -> str:
+    """Detect comma, semicolon, or tab delimiter from a CSV file header sample."""
+    first_line = sample.splitlines()[0] if sample else ""
+    if ';' in first_line and ',' not in first_line:
+        return ';'
+    if '\t' in first_line and ',' not in first_line:
+        return '\t'
+    return ','
+
+
+def _is_id_header(norm: str) -> bool:
+    return norm in ('studentid', 'id', 'student')
+
+
+def _is_link_header(norm: str) -> bool:
+    return (
+        norm in ('link', 'url', 'studentlink', 'transcriptlink')
+        or norm.endswith('link')
+        or norm.endswith('url')
+    )
+
+
+def read_csv_headers(path: str, exclude_id_link: bool = True) -> list[str]:
+    """Return header column names from a student-links CSV file.
+
+    When *exclude_id_link* is True (default), the detected ID and Link columns
+    are omitted so only candidate folder/metadata columns are returned.
+    """
+    try:
+        with open(path, mode='r', encoding='utf-8-sig') as f:
+            sample = f.read(2048)
+            f.seek(0)
+            delimiter = _detect_csv_delimiter(sample)
+            reader = csv.reader(f, delimiter=delimiter)
+            raw_headers = next(reader, [])
+            result: list[str] = []
+            for h in raw_headers:
+                clean = h.strip()
+                if not clean:
+                    continue
+                if exclude_id_link:
+                    norm = clean.lower().replace(' ', '').replace('_', '')
+                    if _is_id_header(norm) or _is_link_header(norm):
+                        continue
+                result.append(clean)
+            return result
+    except Exception:
+        return []
+
+
 def read_links_csv(path: str) -> list[dict]:
     """Parse a student-links CSV file.
 
-    Accepts both comma and semicolon delimiters.  Expects columns whose
+    Accepts comma, semicolon, and tab delimiters.  Expects columns whose
     normalised headers (lower-cased, spaces/underscores stripped) match:
     * ID column: ``studentid``, ``id``, or ``student``
-    * Link column: ``link``, ``url``, or ``studentlink``
+    * Link column: ``link``, ``url``, ``studentlink``, ``transcriptlink``, etc.
 
-    Returns a list of ``{'studentId': ..., 'link': ...}`` dicts.
+    Returns a list of ``{'studentId': ..., 'link': ..., 'columns': {...}}``
+    dicts, where ``'columns'`` maps each original header name to its cell value.
     """
     students: list[dict] = []
     try:
         with open(path, mode='r', encoding='utf-8-sig') as f:
             sample = f.read(2048)
             f.seek(0)
-            delimiter = ';' if ';' in sample and ',' not in sample else ','
+            delimiter = _detect_csv_delimiter(sample)
             reader = csv.reader(f, delimiter=delimiter)
             raw_headers = next(reader, [])
-            headers = [h.strip().lower().replace(' ', '').replace('_', '') for h in raw_headers]
+            clean_headers = [h.strip() for h in raw_headers]
+            headers = [h.lower().replace(' ', '').replace('_', '') for h in clean_headers]
 
             id_idx = link_idx = None
             for idx, h in enumerate(headers):
-                if h in ('studentid', 'id', 'student'):
+                if id_idx is None and _is_id_header(h):
                     id_idx = idx
-                if h in ('link', 'url', 'studentlink'):
+                if link_idx is None and _is_link_header(h):
                     link_idx = idx
 
             if id_idx is None or link_idx is None:
@@ -501,9 +579,15 @@ def read_links_csv(path: str) -> list[dict]:
 
             for row in reader:
                 if row and len(row) > max(id_idx, link_idx):
+                    columns = {
+                        clean_headers[i]: row[i].strip()
+                        for i in range(min(len(clean_headers), len(row)))
+                        if clean_headers[i]
+                    }
                     students.append({
                         'studentId': row[id_idx].strip(),
                         'link': row[link_idx].strip(),
+                        'columns': columns,
                     })
     except Exception:
         return []
@@ -521,7 +605,10 @@ def filter_valid_students(students: list[dict]) -> list[dict]:
                 or sid.lower() in ('studentid', 'id', 'student')
                 or sid == '1'):
             continue
-        result.append({'studentId': sid, 'link': s['link']})
+        entry = {'studentId': sid, 'link': s['link']}
+        if 'columns' in s and isinstance(s['columns'], dict):
+            entry['columns'] = s['columns']
+        result.append(entry)
     return result
 
 

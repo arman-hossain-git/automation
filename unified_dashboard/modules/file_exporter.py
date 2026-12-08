@@ -52,7 +52,7 @@ import urllib.parse
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import WebDriverWait, Select
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, WebDriverException
 
@@ -222,6 +222,9 @@ class FileExporter:
         log=None,
         session_inputs: dict | None = None,
         _module_id_override: str | None = None,
+        folder_columns: list[str] | None = None,
+        filename_column: str = "",
+        skip_template_subfolders: bool = False,
     ) -> None:
         self._log = log or (lambda l, m: None)
         self._on_progress = on_progress or (lambda d: None)
@@ -252,6 +255,9 @@ class FileExporter:
             'download_dir': download_dir,
             'login_url': config.get('login_url', ''),
             'folder_hierarchy_template': folder_hierarchy_template,
+            'folder_columns': list(folder_columns or []),
+            'filename_column': filename_column or '',
+            'skip_template_subfolders': bool(skip_template_subfolders),
         }
         session_data = SessionManager.start_session(active_module_id, session_inputs, total_items=len(students))
         completed_ids = set(session_data.get('completed_item_ids', []))
@@ -270,6 +276,9 @@ class FileExporter:
         config['default_segment']        = default_segment
         config['category_column_index']  = category_column_index
         config['folder_template']        = folder_hierarchy_template or "{studentId}/{segment}/{category}"
+        config['folder_columns']         = [c.strip() for c in (folder_columns or []) if c and c.strip()]
+        config['filename_column']        = (filename_column or '').strip()
+        config['skip_template_subfolders'] = bool(skip_template_subfolders)
         try:
             config['min_columns'] = int(config.get('min_columns') or 2)
         except (ValueError, TypeError):
@@ -323,7 +332,23 @@ class FileExporter:
 
                 student_id          = student['studentId']
                 link                = student['link']
-                student_root_folder = os.path.join(download_dir_abs, student_id)
+                csv_folder_parts    = self._resolve_student_csv_folders(student, config.get('folder_columns', []))
+                config['_current_csv_folders'] = csv_folder_parts
+                config['_current_csv_filename'] = self._resolve_student_csv_value(
+                    student, config.get('filename_column', '')
+                )
+                use_direct_csv_folder = bool(csv_folder_parts and config.get('skip_template_subfolders'))
+                config['folder_template'] = (
+                    "" if use_direct_csv_folder
+                    else (folder_hierarchy_template or "{studentId}/{segment}/{category}")
+                )
+                sanitized_parts     = [sanitize_filename(p) for p in csv_folder_parts]
+                if use_direct_csv_folder:
+                    student_root_folder = os.path.join(download_dir_abs, *sanitized_parts)
+                elif sanitized_parts:
+                    student_root_folder = os.path.join(download_dir_abs, *sanitized_parts, student_id)
+                else:
+                    student_root_folder = os.path.join(download_dir_abs, student_id)
 
                 if student_id in completed_ids:
                     self._log('info', f"[SESSION] Skipping {student_id} — already completed in a previous run of this session.")
@@ -331,6 +356,23 @@ class FileExporter:
                     continue
 
                 t_nav = time.time()
+
+                direct_target_dir = build_output_path(
+                    config['folder_template'], download_dir_abs,
+                    student_id, '', '', 'document.pdf',
+                    csv_folders=config.get('_current_csv_folders'),
+                )
+                if self._armed_download_dir != direct_target_dir:
+                    set_download_behavior(driver, direct_target_dir, log_func=self._log)
+                    self._armed_download_dir = direct_target_dir
+                try:
+                    files_before_nav = set(os.listdir(direct_target_dir))
+                except OSError:
+                    files_before_nav = set()
+                try:
+                    url_before_nav = driver.current_url
+                except Exception:
+                    url_before_nav = ''
 
                 def _do_nav():
                     try:
@@ -427,78 +469,86 @@ class FileExporter:
 
                 learning_engine.record_latency(link, 'page_load', time.time() - t_nav)
 
-                # MyPath tabs are real <a href> navigation links. Some routes
-                # (confirmed: 'finances' for at least one student) render their
-                # panel, pass an immediate check, and only THEN -- a few
-                # seconds later, once an async data-availability check inside
-                # that panel resolves -- get silently redirected away by the
-                # SPA's router (finances -> general, observed even cascading
-                # general -> academics in one run). _reach_route_reliably
-                # settles for a few seconds watching for exactly that before
-                # giving the green light to scan, and skips this record's own
-                # link entirely (rather than scanning the wrong page under a
-                # misleading 'route=finances' label) if the site keeps
-                # bouncing away from it no matter what.
-                intended_route = _route_key(link)
-                route_reachable = True
-                try:
-                    if _route_key(driver.current_url) != intended_route:
-                        route_reachable = self._reach_route_reliably(
-                            driver, intended_route, link, student_id, download_dir_abs)
-                    else:
-                        # Already on the right route right now -- still settle-
-                        # check once, since the redirect that matters here is
-                        # the DELAYED kind that a same-instant check can't see.
-                        route_reachable = self._reach_route_reliably(
-                            driver, intended_route, link, student_id, download_dir_abs,
-                            max_attempts=1)
-                except Exception as settle_err:
-                    self._log('debug', f"Route settle-check failed for {student_id}: {settle_err}")
-                    route_reachable = True  # don't block the record on a settle-check bug
+                direct_files_got = self._capture_direct_link_download(
+                    driver, config, student_id, link,
+                    direct_target_dir, download_dir_abs,
+                    files_before_nav, url_before_nav,
+                )
+                if direct_files_got is not None:
+                    files_got = direct_files_got
+                else:
+                    # MyPath tabs are real <a href> navigation links. Some routes
+                    # (confirmed: 'finances' for at least one student) render their
+                    # panel, pass an immediate check, and only THEN -- a few
+                    # seconds later, once an async data-availability check inside
+                    # that panel resolves -- get silently redirected away by the
+                    # SPA's router (finances -> general, observed even cascading
+                    # general -> academics in one run). _reach_route_reliably
+                    # settles for a few seconds watching for exactly that before
+                    # giving the green light to scan, and skips this record's own
+                    # link entirely (rather than scanning the wrong page under a
+                    # misleading 'route=finances' label) if the site keeps
+                    # bouncing away from it no matter what.
+                    intended_route = _route_key(link)
+                    route_reachable = True
+                    try:
+                        if _route_key(driver.current_url) != intended_route:
+                            route_reachable = self._reach_route_reliably(
+                                driver, intended_route, link, student_id, download_dir_abs)
+                        else:
+                            # Already on the right route right now -- still settle-
+                            # check once, since the redirect that matters here is
+                            # the DELAYED kind that a same-instant check can't see.
+                            route_reachable = self._reach_route_reliably(
+                                driver, intended_route, link, student_id, download_dir_abs,
+                                max_attempts=1)
+                    except Exception as settle_err:
+                        self._log('debug', f"Route settle-check failed for {student_id}: {settle_err}")
+                        route_reachable = True  # don't block the record on a settle-check bug
 
-                files_got = 0
-                if route_reachable:
-                    # Re-check route after settle (avoid a late redirect)
-                    current_route = _route_key(driver.current_url)
-                    if current_route != intended_route:
-                        self._log('warning',
-                            f"Route changed to '{current_route}' after settle check; skipping {student_id}.")
-                        files_got = 0
-                    else:
-                        try:
-                            files_got = self._process_current_page(
-                                driver, wait, config, student_id, student_root_folder,
-                                download_dir_abs, allow_duplicates, filters, main_window, link
-                            )
-                        except Exception as proc_err:
-                            is_dead = (
-                                isinstance(proc_err, BrowserSessionError)
-                                or is_dead_session_error(proc_err)
-                                or not self._session_alive(driver)
-                            )
-                            if is_dead and relaunch_budget > 0 and not self._abort():
-                                recovered = self._try_recover_session(
-                                    driver, proc_err, chrome_options, download_dir_abs,
-                                    login_url, config, relaunch_budget
+                    files_got = 0
+                    if route_reachable:
+                        # Re-check route after settle (avoid a late redirect)
+                        current_route = _route_key(driver.current_url)
+                        if current_route != intended_route:
+                            self._log('warning',
+                                f"Route changed to '{current_route}' after settle check; skipping {student_id}.")
+                            files_got = 0
+                        else:
+                            try:
+                                files_got = self._process_current_page(
+                                    driver, wait, config, student_id, student_root_folder,
+                                    download_dir_abs, allow_duplicates, filters, main_window, link
                                 )
-                                if recovered:
-                                    driver, wait, main_window, relaunch_budget = recovered
-                                    self._log('warning',
-                                              f"Recovered from crash during {student_id}; "
-                                              f"skipping this record and continuing.")
-                                    SessionManager.update_item_status(active_module_id, student_id, success=False)
-                                    self._on_progress({'type': 'student_done', 'students_traversed': idx+1, 'total_students': len(students)})
-                                    continue
-                                else:
-                                    self._log('error', "Could not recover browser session -- stopping the run.")
+                            except Exception as proc_err:
+                                is_dead = (
+                                    isinstance(proc_err, BrowserSessionError)
+                                    or is_dead_session_error(proc_err)
+                                    or not self._session_alive(driver)
+                                )
+                                if is_dead and relaunch_budget > 0 and not self._abort():
+                                    recovered = self._try_recover_session(
+                                        driver, proc_err, chrome_options, download_dir_abs,
+                                        login_url, config, relaunch_budget
+                                    )
+                                    if recovered:
+                                        driver, wait, main_window, relaunch_budget = recovered
+                                        self._log('warning',
+                                                  f"Recovered from crash during {student_id}; "
+                                                  f"skipping this record and continuing.")
+                                        SessionManager.update_item_status(active_module_id, student_id, success=False)
+                                        self._on_progress({'type': 'student_done', 'students_traversed': idx+1, 'total_students': len(students)})
+                                        continue
+                                    else:
+                                        self._log('error', "Could not recover browser session -- stopping the run.")
+                                        break
+                                elif is_dead:
+                                    self._log('error',
+                                              f"Browser session crashed while processing {student_id}: {proc_err}. "
+                                              f"No relaunch budget remaining -- stopping.")
                                     break
-                            elif is_dead:
-                                self._log('error',
-                                          f"Browser session crashed while processing {student_id}: {proc_err}. "
-                                          f"No relaunch budget remaining -- stopping.")
-                                break
-                            else:
-                                self._log('error', f"Unexpected error processing {student_id}: {proc_err}")
+                                else:
+                                    self._log('error', f"Unexpected error processing {student_id}: {proc_err}")
 
                 learning_engine.record_student_insight(student_id, 'has_files', files_got > 0)
                 if files_got == 0:
@@ -571,6 +621,9 @@ class FileExporter:
         abort_flag=None,
         log=None,
         session_inputs: dict | None = None,
+        folder_columns: list[str] | None = None,
+        filename_column: str = "",
+        skip_template_subfolders: bool = False,
     ) -> None:
         """Run file exporter with *n_workers* independent Chrome instances
         working in parallel, each handling a separate slice of students.
@@ -599,6 +652,9 @@ class FileExporter:
             'download_dir': download_dir,
             'login_url': config.get('login_url', ''),
             'folder_hierarchy_template': folder_hierarchy_template,
+            'folder_columns': list(folder_columns or []),
+            'filename_column': filename_column or '',
+            'skip_template_subfolders': bool(skip_template_subfolders),
         }
         session_data = SessionManager.start_session(MODULE_ID, session_inputs, total_items=total_count)
         completed_ids = SessionManager.get_all_completed_item_ids(MODULE_ID)
@@ -717,6 +773,9 @@ class FileExporter:
                     log=worker_log,
                     session_inputs=session_inputs,
                     _module_id_override=worker_module_id,
+                    folder_columns=folder_columns,
+                    filename_column=filename_column,
+                    skip_template_subfolders=skip_template_subfolders,
                 )
             except Exception as w_err:
                 worker_log('error', f"Worker encountered an unhandled error: {w_err}")
@@ -767,6 +826,49 @@ class FileExporter:
             total_files=total_files,
             duration_sec=duration,
         )
+
+    @staticmethod
+    def _resolve_student_csv_value(student: dict, column_name: str) -> str:
+        """Extract a single trimmed cell value from *student['columns']* for *column_name*."""
+        key = (column_name or '').strip()
+        if not key:
+            return ''
+        cols = student.get('columns') or {}
+        if not cols:
+            return ''
+        val = cols.get(key)
+        if val is None:
+            lower_map = {k.strip().lower(): v for k, v in cols.items()}
+            val = lower_map.get(key.lower())
+        return str(val).strip() if val is not None else ''
+
+    @staticmethod
+    def _resolve_student_csv_folders(student: dict, folder_columns: list[str]) -> list[str]:
+        """Extract ordered non-empty folder segments from *student['columns']*, splitting nested '/' or '\\'."""
+        if not folder_columns:
+            return []
+        parts: list[str] = []
+        for col_name in folder_columns:
+            raw_val = FileExporter._resolve_student_csv_value(student, col_name)
+            if not raw_val:
+                continue
+            for seg in raw_val.replace('\\', '/').split('/'):
+                seg_s = seg.strip()
+                if seg_s and seg_s not in ('.', '..'):
+                    parts.append(seg_s)
+        return parts
+
+    @staticmethod
+    def _apply_csv_filename_override(config: dict, original_name: str, default_ext: str = "") -> str:
+        """Return sanitized filename, using CSV filename override when configured."""
+        override = (config.get('_current_csv_filename') or '').strip()
+        if not override:
+            return _sanitize(original_name)
+        orig_ext = os.path.splitext(original_name)[1] or default_ext
+        ov_base, ov_ext = os.path.splitext(override)
+        if ov_ext and ov_ext.lower() == orig_ext.lower():
+            return _sanitize(override)
+        return _sanitize(override) + orig_ext
 
     # ------------------------------------------------------------------ #
     # File logger
@@ -860,6 +962,20 @@ class FileExporter:
         user_input.send_keys(config['username'])
         pass_input.clear()
         pass_input.send_keys(config['password'])
+
+        role = (config.get('role') or '').strip()
+        role_xpath = (config.get('role_xpath') or '').strip()
+        if role:
+            effective_role_xpath = role_xpath or (
+                "//select[contains(translate(@id,'ROLE','role'),'role')] "
+                "| //select[contains(translate(@name,'ROLE','role'),'role')]"
+            )
+            try:
+                role_el = driver.find_element(By.XPATH, effective_role_xpath)
+                Select(role_el).select_by_visible_text(role)
+            except Exception as role_err:
+                self._log('warning', f"Could not select login role '{role}': {role_err}")
+
         login_btn.click()
 
         # Wait for the ACTUAL success signal -- the password field disappearing --
@@ -1179,6 +1295,121 @@ class FileExporter:
     # ------------------------------------------------------------------ #
     # Unified per-page processing + tab discovery + generic generate buttons
     # ------------------------------------------------------------------ #
+
+    def _capture_direct_link_download(
+        self, driver, config: dict, student_id: str, link: str,
+        target_dir: str, download_dir_abs: str,
+        files_before_nav: set, url_before_nav: str,
+    ) -> int | None:
+        """Detect and finalize a file download triggered directly by navigating to *link*.
+
+        Returns ``1`` if a direct download or inline non-HTML document was captured,
+        or ``None`` if *link* rendered a normal HTML page that should be scraped.
+        """
+        def _has_download_activity() -> list[str]:
+            try:
+                current = set(os.listdir(target_dir))
+            except OSError:
+                return []
+            return [f for f in (current - files_before_nav)]
+
+        new_entries = _has_download_activity()
+        try:
+            current_url = driver.current_url
+        except Exception:
+            current_url = ''
+
+        # When Chrome turns a navigation into a direct download, current_url stays
+        # at url_before_nav. Poll briefly in case the file lands slightly after get().
+        if not new_entries and url_before_nav and current_url == url_before_nav and current_url != link:
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                time.sleep(0.2)
+                new_entries = _has_download_activity()
+                if new_entries:
+                    break
+
+        if new_entries:
+            csv_fn = (config.get('_current_csv_filename') or '').strip()
+            # Wait briefly so _resolve_native_download sees the finished filename if still .crdownload
+            wait_for_downloads_to_finish(target_dir, timeout=20)
+            try:
+                finished_new = [
+                    f for f in (set(os.listdir(target_dir)) - files_before_nav)
+                    if not f.endswith(('.crdownload', '.tmp'))
+                ]
+            except OSError:
+                finished_new = []
+
+            if csv_fn:
+                desired_name = _sanitize(csv_fn)
+            elif finished_new:
+                desired_name = finished_new[0]
+            else:
+                desired_name = f"{student_id}.pdf"
+
+            result = self._resolve_native_download(target_dir, desired_name, files_before_nav)
+            if result in ('downloaded', 'duplicate'):
+                saved_name = desired_name
+                if finished_new:
+                    orig_ext = os.path.splitext(finished_new[0])[1]
+                    if orig_ext and not os.path.splitext(saved_name)[1]:
+                        saved_name += orig_ext
+                file_ext = os.path.splitext(saved_name)[1].replace('.', '').upper() or 'PDF'
+                comment = 'Direct link download' if result == 'downloaded' else 'Duplicate content already on disk'
+                self._write_log_csv(download_dir_abs, [{
+                    'studentId': student_id,
+                    'fileName': saved_name,
+                    'fileType': file_ext,
+                    'directory': target_dir,
+                    'action': 'downloaded',
+                    'actionComment': comment,
+                    'validation': 'verified',
+                }])
+                self._on_progress({
+                    'type': 'file_done',
+                    'files_done': 1,
+                    'student_files_done': 1,
+                    'student_files_total': 1,
+                })
+                self._log('info', f"[DIRECT] Captured direct download for {student_id} -> {os.path.join(target_dir, saved_name)}")
+                return 1
+
+        # Case 2: Browser rendered a non-HTML document inline (e.g. application/pdf viewer)
+        try:
+            content_type = (driver.execute_script("return document.contentType || '';") or '').lower()
+        except Exception:
+            content_type = ''
+
+        if content_type and 'html' not in content_type and 'text/plain' not in content_type:
+            default_ext = '.pdf' if 'pdf' in content_type else ''
+            csv_fn = (config.get('_current_csv_filename') or '').strip()
+            if csv_fn:
+                desired_name = self._apply_csv_filename_override(config, f"document{default_ext}", default_ext=default_ext)
+            else:
+                desired_name = _sanitize(f"{student_id}{default_ext}")
+            result = self._force_download_via_fetch(driver, current_url or link, target_dir, desired_name)
+            if result in ('downloaded', 'duplicate'):
+                file_ext = os.path.splitext(desired_name)[1].replace('.', '').upper() or 'PDF'
+                self._write_log_csv(download_dir_abs, [{
+                    'studentId': student_id,
+                    'fileName': desired_name,
+                    'fileType': file_ext,
+                    'directory': target_dir,
+                    'action': 'downloaded',
+                    'actionComment': f'Direct {content_type} fetch',
+                    'validation': 'verified',
+                }])
+                self._on_progress({
+                    'type': 'file_done',
+                    'files_done': 1,
+                    'student_files_done': 1,
+                    'student_files_total': 1,
+                })
+                self._log('info', f"[DIRECT] Captured inline {content_type} for {student_id} -> {os.path.join(target_dir, desired_name)}")
+                return 1
+
+        return None
 
     def _process_current_page(
         self, driver, wait, config, student_id, student_root_folder,
@@ -1673,7 +1904,7 @@ class FileExporter:
             if filters and not self._item_passes_filters(pseudo_item, filters):
                 continue
 
-            safe_label = _sanitize(label)
+            safe_label = self._apply_csv_filename_override(config, label, default_ext="")
             seen_names[safe_label] = seen_names.get(safe_label, 0) + 1
             occurrence = seen_names[safe_label]
             if allow_duplicates and occurrence > 1:
@@ -1683,7 +1914,8 @@ class FileExporter:
                 effective_name = safe_label
 
             category_folder = build_output_path(
-                folder_template, download_dir_abs, student_id, route, route, effective_name
+                folder_template, download_dir_abs, student_id, route, route, effective_name,
+                csv_folders=config.get('_current_csv_folders'),
             )
 
             self._log('info', f"    [GENERIC] Capturing '{label}' for {student_id} ({route})...")
@@ -1748,10 +1980,11 @@ class FileExporter:
             href = item.get('href')
 
             category_folder = build_output_path(
-                folder_template, download_dir_abs, student_id, seg, sub, file_name
+                folder_template, download_dir_abs, student_id, seg, sub, file_name,
+                csv_folders=config.get('_current_csv_folders'),
             )
 
-            safe_check = _sanitize(file_name)
+            safe_check = self._apply_csv_filename_override(config, file_name)
             seen_names[safe_check] = seen_names.get(safe_check, 0) + 1
             occurrence = seen_names[safe_check]
             if allow_duplicates and occurrence > 1:
@@ -2244,10 +2477,11 @@ class FileExporter:
                 category_for_folder = _sanitize(file_type) if file_type and file_type != 'N/A' else seg_name
                 category_folder = build_output_path(
                     folder_template, download_dir_abs,
-                    student_id, seg_name, category_for_folder, file_name
+                    student_id, seg_name, category_for_folder, file_name,
+                    csv_folders=config.get('_current_csv_folders'),
                 )
 
-                safe_check = _sanitize(file_name)
+                safe_check = self._apply_csv_filename_override(config, file_name)
                 seen_names[safe_check] = seen_names.get(safe_check, 0) + 1
                 occurrence = seen_names[safe_check]
                 if allow_duplicates and occurrence > 1:
@@ -3355,7 +3589,10 @@ class FileExporter:
         for p in programs:
             name_counts[p] = name_counts.get(p, 0) + 1
         seen_occurrence = {}
-        dest_folder = os.path.join(student_root_folder, "Profile Docs")
+        if config.get('_current_csv_folders') and config.get('skip_template_subfolders'):
+            dest_folder = student_root_folder
+        else:
+            dest_folder = os.path.join(student_root_folder, "Profile Docs")
 
         first_pass_buttons = self._get_generate_buttons(driver, config)
         total_est = len(programs) * max(len(first_pass_buttons), 1)
@@ -3390,9 +3627,13 @@ class FileExporter:
                         continue
                     btn = current_buttons[b_idx]
                     base_label = self._generate_button_label(btn)
-                    doc_label = f"{folder_name} - {base_label}"
-                    if needs_suffix:
-                        doc_label = f"{doc_label} {occurrence}"
+                    csv_fn = (config.get('_current_csv_filename') or '').strip()
+                    if csv_fn:
+                        doc_label = _sanitize(os.path.splitext(csv_fn)[0] if csv_fn.lower().endswith('.pdf') else csv_fn)
+                    else:
+                        doc_label = f"{folder_name} - {base_label}"
+                        if needs_suffix:
+                            doc_label = f"{doc_label} {occurrence}"
 
                     pseudo_item = {'category': folder_name, 'link_text': doc_label + '.pdf', 'href': ''}
                     if filters and not self._item_passes_filters(pseudo_item, filters):

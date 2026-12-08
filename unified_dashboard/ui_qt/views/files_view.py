@@ -16,7 +16,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QComboBox, QCheckBox, QRadioButton, QButtonGroup, QGroupBox, QFrame,
-    QMessageBox, QSpinBox
+    QMessageBox, QSpinBox, QListWidget, QListWidgetItem, QPushButton,
+    QAbstractItemView
 )
 from ui_qt.theme import (
     BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER_SUBTLE,
@@ -25,7 +26,7 @@ from ui_qt.theme import (
 )
 from ui_qt.components.base_tool_widget import BaseToolWidget
 from core.settings_manager import settings
-from core.utils import load_credentials, read_links_csv
+from core.utils import load_credentials, read_links_csv, read_csv_headers
 from modules.file_exporter import FileExporter
 from modules.file_uploader import FileUploader
 
@@ -140,7 +141,7 @@ class FilesView(BaseToolWidget):
 
         self.row_links = self.create_file_picker_row(
             ic_layout, "Record Links CSV (.csv):",
-            lambda p: setattr(self, "links_path", p),
+            self._on_links_csv_selected,
             is_directory=False, file_types="CSV Files (*.csv);;All Files (*.*)"
         )
 
@@ -182,9 +183,110 @@ class FilesView(BaseToolWidget):
         row_tmpl.addWidget(self.txt_template)
         tmpl_layout.addLayout(row_tmpl)
 
-        lbl_tokens = QLabel("Available Tokens: {studentId}, {studentName}, {segment}, {category}, {year}")
+        lbl_tokens = QLabel("Available Tokens: {studentId}, {segment}, {category}, {ext}, {date}, {folders}")
         lbl_tokens.setStyleSheet(f"font-size: 11px; color: {TEXT_MUTED};")
         tmpl_layout.addWidget(lbl_tokens)
+
+        # ── 3b. Nested CSV Folder Columns Selector ─────────────────────
+        folder_cols_header = QHBoxLayout()
+        lbl_fcols = QLabel("CSV Folder Columns (Nested):")
+        lbl_fcols.setStyleSheet(f"font-weight: 600; color: {TEXT_PRIMARY};")
+        lbl_fcols_hint = QLabel("(check & order outer → inner)")
+        lbl_fcols_hint.setStyleSheet(f"font-size: 11px; color: {TEXT_MUTED};")
+
+        self.btn_refresh_cols = QPushButton("↻ Refresh")
+        self.btn_refresh_cols.setFixedHeight(24)
+        self.btn_refresh_cols.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_cols.setToolTip("Reload columns from the selected Record Links CSV")
+        self.btn_refresh_cols.clicked.connect(lambda: self.load_csv_columns(self.links_path))
+
+        self.btn_clear_cols = QPushButton("Clear")
+        self.btn_clear_cols.setFixedHeight(24)
+        self.btn_clear_cols.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_cols.setToolTip("Uncheck all selected folder columns")
+        self.btn_clear_cols.clicked.connect(self._clear_folder_columns)
+
+        folder_cols_header.addWidget(lbl_fcols)
+        folder_cols_header.addWidget(lbl_fcols_hint)
+        folder_cols_header.addStretch()
+        folder_cols_header.addWidget(self.btn_refresh_cols)
+        folder_cols_header.addWidget(self.btn_clear_cols)
+        tmpl_layout.addLayout(folder_cols_header)
+
+        self.lbl_csv_cols_status = QLabel("Select a Record Links CSV above to load available folder columns.")
+        self.lbl_csv_cols_status.setStyleSheet(f"font-size: 11px; color: {TEXT_MUTED}; font-style: italic;")
+        tmpl_layout.addWidget(self.lbl_csv_cols_status)
+
+        cols_body = QHBoxLayout()
+        cols_body.setSpacing(8)
+
+        self.list_folder_cols = QListWidget()
+        self.list_folder_cols.setMaximumHeight(110)
+        self.list_folder_cols.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.list_folder_cols.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.list_folder_cols.setStyleSheet(
+            f"QListWidget {{ background: {BG_INPUT}; color: {TEXT_PRIMARY}; "
+            f"border: 1px solid {BORDER_SUBTLE}; border-radius: 4px; padding: 2px; }}"
+            f"QListWidget::item {{ padding: 3px 6px; }}"
+        )
+        self.list_folder_cols.itemChanged.connect(lambda _: self._update_folder_preview())
+        self.list_folder_cols.model().rowsMoved.connect(lambda *_: self._update_folder_preview())
+        self.list_folder_cols.setVisible(False)
+        cols_body.addWidget(self.list_folder_cols, stretch=1)
+
+        order_btns = QVBoxLayout()
+        order_btns.setSpacing(4)
+        self.btn_col_up = QPushButton("▲ Up")
+        self.btn_col_up.setFixedWidth(68)
+        self.btn_col_up.setFixedHeight(26)
+        self.btn_col_up.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_col_up.setToolTip("Move selected column up (outer folder)")
+        self.btn_col_up.clicked.connect(lambda: self._move_folder_col(-1))
+
+        self.btn_col_down = QPushButton("▼ Down")
+        self.btn_col_down.setFixedWidth(68)
+        self.btn_col_down.setFixedHeight(26)
+        self.btn_col_down.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_col_down.setToolTip("Move selected column down (inner nested folder)")
+        self.btn_col_down.clicked.connect(lambda: self._move_folder_col(1))
+
+        order_btns.addWidget(self.btn_col_up)
+        order_btns.addWidget(self.btn_col_down)
+        order_btns.addStretch()
+        self.btn_col_up.setVisible(False)
+        self.btn_col_down.setVisible(False)
+        cols_body.addLayout(order_btns)
+
+        tmpl_layout.addLayout(cols_body)
+
+        self.chk_skip_template_subfolders = QCheckBox(
+            "Export directly into selected CSV folder(s) (omit Template subfolders)"
+        )
+        self.chk_skip_template_subfolders.setChecked(True)
+        self.chk_skip_template_subfolders.setToolTip(
+            "When checked and CSV folder column(s) are selected, files are saved directly under\n"
+            "<Save Dir>/<CSV folder(s)> without adding {studentId}/{segment}/{category} subfolders."
+        )
+        self.chk_skip_template_subfolders.toggled.connect(lambda _: self._update_folder_preview())
+        tmpl_layout.addWidget(self.chk_skip_template_subfolders)
+
+        row_fn_col = QHBoxLayout()
+        lbl_fn_col = QLabel("CSV Filename Column:")
+        lbl_fn_col.setStyleSheet(f"font-weight: 600; color: {TEXT_PRIMARY}; min-width: 140px;")
+        self.combo_filename_col = QComboBox()
+        self.combo_filename_col.addItem("(Use original / portal filename)")
+        self.combo_filename_col.setToolTip(
+            "Optional CSV column to use as the downloaded file name (preserving file extension)."
+        )
+        self.combo_filename_col.currentIndexChanged.connect(lambda _: self._update_folder_preview())
+        row_fn_col.addWidget(lbl_fn_col)
+        row_fn_col.addWidget(self.combo_filename_col, stretch=1)
+        tmpl_layout.addLayout(row_fn_col)
+
+        self.lbl_folder_preview = QLabel(f"Path Preview: {DEFAULT_TEMPLATE}")
+        self.lbl_folder_preview.setStyleSheet(f"font-size: 11px; color: {ACCENT_INFO};")
+        tmpl_layout.addWidget(self.lbl_folder_preview)
+        self.txt_template.textChanged.connect(lambda _: self._update_folder_preview())
 
         f_grid = QGridLayout()
         f_grid.setSpacing(10)
@@ -326,6 +428,148 @@ class FilesView(BaseToolWidget):
         ic_layout.insertWidget(ic_layout.count() - 1, opts_group)
 
     # ------------------------------------------------------------------
+    # CSV Folder Columns Helpers
+    # ------------------------------------------------------------------
+    def _on_links_csv_selected(self, path: str):
+        self.links_path = path
+        self.load_csv_columns(path)
+
+    def load_csv_columns(self, csv_path: str):
+        """Populate the folder-column list and filename-column combo from *csv_path* headers."""
+        prev_selected = self.get_selected_folder_columns()
+        prev_fn_col = self.get_selected_filename_column()
+        self.list_folder_cols.blockSignals(True)
+        self.list_folder_cols.clear()
+        self.combo_filename_col.blockSignals(True)
+        self.combo_filename_col.clear()
+        self.combo_filename_col.addItem("(Use original / portal filename)")
+
+        if not csv_path or not os.path.isfile(csv_path):
+            self.lbl_csv_cols_status.setText("Select a Record Links CSV above to load available folder columns.")
+            self.lbl_csv_cols_status.setVisible(True)
+            self.list_folder_cols.setVisible(False)
+            self.btn_col_up.setVisible(False)
+            self.btn_col_down.setVisible(False)
+            self.list_folder_cols.blockSignals(False)
+            self.combo_filename_col.blockSignals(False)
+            self._update_folder_preview()
+            return
+
+        headers = read_csv_headers(csv_path, exclude_id_link=True)
+        if not headers:
+            self.lbl_csv_cols_status.setText("No extra folder columns found in CSV (only ID & Link columns detected).")
+            self.lbl_csv_cols_status.setVisible(True)
+            self.list_folder_cols.setVisible(False)
+            self.btn_col_up.setVisible(False)
+            self.btn_col_down.setVisible(False)
+            self.list_folder_cols.blockSignals(False)
+            self.combo_filename_col.blockSignals(False)
+            self._update_folder_preview()
+            return
+
+        # Populate filename column combo
+        for col in headers:
+            self.combo_filename_col.addItem(col)
+        if prev_fn_col and prev_fn_col in headers:
+            self.combo_filename_col.setCurrentText(prev_fn_col)
+
+        # Keep previously checked columns first in their chosen order, then remaining headers
+        ordered_headers = [c for c in prev_selected if c in headers] + [c for c in headers if c not in prev_selected]
+        prev_set = set(prev_selected)
+        for col in ordered_headers:
+            item = QListWidgetItem(col)
+            item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsDragEnabled
+            )
+            item.setCheckState(Qt.CheckState.Checked if col in prev_set else Qt.CheckState.Unchecked)
+            self.list_folder_cols.addItem(item)
+
+        self.lbl_csv_cols_status.setVisible(False)
+        self.list_folder_cols.setVisible(True)
+        self.btn_col_up.setVisible(True)
+        self.btn_col_down.setVisible(True)
+        self.list_folder_cols.blockSignals(False)
+        self.combo_filename_col.blockSignals(False)
+        self._update_folder_preview()
+
+    def get_selected_filename_column(self) -> str:
+        """Return selected CSV filename column name, or '' if using original filename."""
+        if self.combo_filename_col.currentIndex() <= 0:
+            return ""
+        return self.combo_filename_col.currentText().strip()
+
+    def get_selected_folder_columns(self) -> list[str]:
+        """Return checked CSV folder column names in top-to-bottom nesting order."""
+        selected: list[str] = []
+        for i in range(self.list_folder_cols.count()):
+            item = self.list_folder_cols.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                selected.append(item.text())
+        return selected
+
+    def set_selected_folder_columns(self, columns: list[str]):
+        """Check and order *columns* at the top of the folder-column list."""
+        available = [self.list_folder_cols.item(i).text() for i in range(self.list_folder_cols.count())]
+        wanted = [c for c in columns if c in available]
+        remaining = [c for c in available if c not in wanted]
+        self.list_folder_cols.blockSignals(True)
+        self.list_folder_cols.clear()
+        wanted_set = set(wanted)
+        for col in wanted + remaining:
+            item = QListWidgetItem(col)
+            item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+                | Qt.ItemFlag.ItemIsDragEnabled
+            )
+            item.setCheckState(Qt.CheckState.Checked if col in wanted_set else Qt.CheckState.Unchecked)
+            self.list_folder_cols.addItem(item)
+        self.list_folder_cols.blockSignals(False)
+        self._update_folder_preview()
+
+    def _clear_folder_columns(self):
+        self.list_folder_cols.blockSignals(True)
+        for i in range(self.list_folder_cols.count()):
+            self.list_folder_cols.item(i).setCheckState(Qt.CheckState.Unchecked)
+        self.list_folder_cols.blockSignals(False)
+        self._update_folder_preview()
+
+    def _move_folder_col(self, delta: int):
+        row = self.list_folder_cols.currentRow()
+        if row < 0:
+            return
+        new_row = row + delta
+        if new_row < 0 or new_row >= self.list_folder_cols.count():
+            return
+        self.list_folder_cols.blockSignals(True)
+        item = self.list_folder_cols.takeItem(row)
+        self.list_folder_cols.insertItem(new_row, item)
+        self.list_folder_cols.setCurrentRow(new_row)
+        self.list_folder_cols.blockSignals(False)
+        self._update_folder_preview()
+
+    def _update_folder_preview(self):
+        tmpl = self.txt_template.text().strip() or DEFAULT_TEMPLATE
+        cols = self.get_selected_folder_columns()
+        fn_col = self.get_selected_filename_column()
+        fn_part = f"/{{{fn_col}}}.<ext>" if fn_col else ""
+        if cols:
+            folder_tokens = "/".join(f"{{{c}}}" for c in cols)
+            if self.chk_skip_template_subfolders.isChecked():
+                preview = folder_tokens
+            elif "{folders}" in tmpl or "{csv_folders}" in tmpl:
+                preview = tmpl.replace("{folders}", folder_tokens).replace("{csv_folders}", folder_tokens)
+            else:
+                preview = f"{folder_tokens}/{tmpl}"
+        else:
+            preview = tmpl.replace("{folders}", "").replace("{csv_folders}", "").strip("/")
+        self.lbl_folder_preview.setText(f"Path Preview: <Save Dir>/{preview}{fn_part}")
+
+    # ------------------------------------------------------------------
     # Reactive Mode Switching & Navigation Hooks
     # ------------------------------------------------------------------
     def set_sub_feature(self, sub_feature_id: str):
@@ -411,6 +655,9 @@ class FilesView(BaseToolWidget):
                 "links_path": self.links_path,
                 "download_dir": self.download_dir,
                 "folder_template": self.txt_template.text().strip(),
+                "folder_columns": self.get_selected_folder_columns(),
+                "filename_column": self.get_selected_filename_column(),
+                "skip_template_subfolders": self.chk_skip_template_subfolders.isChecked(),
                 "segments": self.txt_segments.text().strip(),
                 "category_col": self.txt_category_col.text().strip(),
                 "extensions": self.txt_extensions.text().strip(),
@@ -465,6 +712,9 @@ class FilesView(BaseToolWidget):
                 "target_links_path": target_links,
                 "staging_dir": effective_staging,
                 "folder_template": self.txt_template.text().strip() or DEFAULT_TEMPLATE,
+                "folder_columns": self.get_selected_folder_columns(),
+                "filename_column": self.get_selected_filename_column(),
+                "skip_template_subfolders": self.chk_skip_template_subfolders.isChecked(),
                 "segments": self.txt_segments.text().strip(),
                 "category_col": self.txt_category_col.text().strip(),
                 "extensions": self.txt_extensions.text().strip(),
@@ -539,12 +789,22 @@ class FilesView(BaseToolWidget):
                     prog_cb(completed, total)
                 kpi_cb(data)
 
+            folder_cols = inputs.get("folder_columns") or []
+            fn_col = inputs.get("filename_column", "")
+            skip_tmpl = inputs.get("skip_template_subfolders", False)
+            if folder_cols:
+                log_cb(f"Nested CSV folder columns: {' / '.join(folder_cols)}", "INFO")
+            if fn_col:
+                log_cb(f"CSV filename column override: {fn_col}", "INFO")
             log_cb(f"Initializing File Exporter engine ({workers_tag})...", "INFO")
             common_kwargs = dict(
                 config=config,
                 students=students,
                 download_dir=inputs["download_dir"],
                 folder_hierarchy_template=inputs.get("folder_template", DEFAULT_TEMPLATE),
+                folder_columns=folder_cols,
+                filename_column=fn_col,
+                skip_template_subfolders=skip_tmpl,
                 allow_duplicates=inputs.get("allow_dups", True),
                 segment_names_str=inputs.get("segments", ""),
                 category_column_index=int(inputs.get("category_col", 2) or 2),
@@ -669,6 +929,9 @@ class FilesView(BaseToolWidget):
                 students=source_students,
                 download_dir=staging_dir,
                 folder_hierarchy_template=inputs.get("folder_template", DEFAULT_TEMPLATE),
+                folder_columns=inputs.get("folder_columns") or [],
+                filename_column=inputs.get("filename_column", ""),
+                skip_template_subfolders=inputs.get("skip_template_subfolders", False),
                 allow_duplicates=inputs.get("allow_dups", True),
                 segment_names_str=inputs.get("segments", ""),
                 category_column_index=int(inputs.get("category_col", 2) or 2),
